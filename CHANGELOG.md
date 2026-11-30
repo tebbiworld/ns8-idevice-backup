@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.1 — 2026-11-30
+
+- pymobiledevice3 11.14.0 → 11.67.2 (automatic upstream update).
+
 ## 1.6.0 — 2026-10-18
 
 ### Added

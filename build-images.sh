@@ -13,7 +13,7 @@ reponame="idevice-backup"
 
 # The engine image bundles pymobiledevice3 (pinned). The auto-release workflow
 # bumps this reference when a newer pymobiledevice3 tag appears on GitHub.
-pmd3_ref="github.com/doronz88/pymobiledevice3:11.14.0"
+pmd3_ref="github.com/doronz88/pymobiledevice3:11.67.2"
 pmd3_version="${pmd3_ref##*:}"
 
 app_image="${repobase}/idevice-backup-app:${IMAGETAG:-latest}"
