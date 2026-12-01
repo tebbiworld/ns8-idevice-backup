@@ -43,6 +43,8 @@ jobs:
 
       - name: Compare pinned and upstream version
         id: upstream
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/upstream_check.py
 
       - name: Check release interval
