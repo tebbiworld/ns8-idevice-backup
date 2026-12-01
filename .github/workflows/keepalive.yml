@@ -1,0 +1,31 @@
+name: "Keepalive"
+
+# Public repositories disable schedule-triggered workflows after 60 days with
+# no repository activity (that is why "Auto release on upstream update" got
+# turned off while the upstream was stable). This commits a timestamp once a
+# month so the repository stays active and the schedules keep firing. The
+# "[skip ci]" in the commit message stops this push from triggering the image
+# build/tests; the commit still counts as activity and resets the 60-day timer.
+# A monthly cadence (< 60 days) also keeps this workflow itself alive.
+
+on:
+  schedule:
+    - cron: "41 3 5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Commit keepalive timestamp
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/keepalive
+          git commit -m "chore: keepalive [skip ci]" || exit 0
+          git push
