@@ -6,42 +6,118 @@
 #
 
 # Automatic backups. Triggered hourly by idevice-autobackup.timer. For every
-# device whose last SUCCESSFUL backup is older than the configured interval (and
-# that has a WiFi IP and is not opted out), run the normal run-backup action.
-# Devices that are asleep/unreachable simply fail this run and are retried on the
-# next hourly tick, so the interval is a floor, not a fixed clock time.
+# device that is due (its last SUCCESSFUL backup is older than
+# AUTOBACKUP_INTERVAL_HOURS), reachable and — if required — on power, run the
+# normal run-backup action. The interval is a floor, not a fixed clock time.
+#
+# iOS 26+/27 asks for the device passcode at the START of every backup, so a
+# device that keeps failing would raise a passcode prompt every single hour.
+# Two guards prevent that storm (both only apply to these automatic runs, never
+# to a manual backup from the cluster-admin or the portal):
+#   * reachability pre-check — a bare TCP connect to the lockdown port. It does
+#     NOT open a lockdown session, so it never wakes the phone or asks for the
+#     passcode (unlike a real backup or `idevice-tool ping`). An unreachable
+#     device (asleep, off the WiFi) is skipped silently and NOT counted as a
+#     failure, so it is retried as soon as it is back.
+#   * error backoff — after a failed attempt the device is left alone for a
+#     growing delay (AUTOBACKUP_BACKOFF_HOURS, doubling up to
+#     AUTOBACKUP_BACKOFF_MAX_HOURS) instead of every hour. After
+#     AUTOBACKUP_ATTENTION_AFTER failures in a row the device is flagged
+#     "needs attention" (shown in the UI and mailed once; see run-backup/10backup
+#     and pypkg/backupnotify.py). last_attempt is tracked apart from last_backup
+#     (the last success) so a permanently failing device does not look "due"
+#     every hour.
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
 
-env = os.environ
-if env.get("AUTOBACKUP_ENABLED", "false").strip().lower() not in ("1", "true", "yes", "on"):
-    print("autobackup: disabled", file=sys.stderr)
-    sys.exit(0)
+import devreg
 
-try:
-    interval = max(1.0, float(env.get("AUTOBACKUP_INTERVAL_HOURS", "24"))) * 3600.0
-except ValueError:
-    interval = 24 * 3600.0
+LOCKDOWN_PORT = 62078
 
 
-def load_devices():
+def truthy(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def config(env=None):
+    """Read the scheduler options once, with safe fallbacks."""
+    env = os.environ if env is None else env
+
+    def seconds(key, default_hours):
+        try:
+            return max(1.0, float(env.get(key) or default_hours)) * 3600.0
+        except (TypeError, ValueError):
+            return float(default_hours) * 3600.0
+
     try:
-        with open("devices.json") as fp:
-            return json.load(fp)
-    except FileNotFoundError:
-        return {}
+        reach_timeout = max(1.0, float(env.get("AUTOBACKUP_REACH_TIMEOUT") or 3))
+    except (TypeError, ValueError):
+        reach_timeout = 3.0
+
+    # AUTOBACKUP_ATTENTION_AFTER (how many failures in a row flag "needs
+    # attention") is read where the outcome is recorded, in run-backup/10backup.
+    return {
+        "interval": seconds("AUTOBACKUP_INTERVAL_HOURS", 24),
+        "backoff_base": seconds("AUTOBACKUP_BACKOFF_HOURS", 6),
+        "backoff_max": seconds("AUTOBACKUP_BACKOFF_MAX_HOURS", 12),
+        "require_power": truthy(env.get("AUTOBACKUP_REQUIRE_POWER")),
+        "reach_timeout": reach_timeout,
+    }
 
 
-require_power = env.get("AUTOBACKUP_REQUIRE_POWER", "false").strip().lower() in ("1", "true", "yes", "on")
+def backoff_delay(fail_count, base, maximum):
+    """Seconds to leave a failing device alone before the next automatic
+    attempt: `base`, doubling with each further consecutive failure, capped at
+    `maximum`."""
+    n = max(1, min(int(fail_count or 1), 20))  # cap the exponent, never overflow
+    return min(maximum, base * (2 ** (n - 1)))
+
+
+def attempt_decision(dev, now, cfg):
+    """Pure decision for one device: (proceed, reason).
+
+    proceed is True when the device is due (its last success is older than the
+    interval) and not inside an error-backoff window; the caller still has to
+    check that it is reachable (and on power, if required) before backing up.
+    A non-empty reason is a backoff skip worth logging; the quiet skips
+    (opted out, no IP, simply not due yet) return (False, "")."""
+    if dev.get("auto_backup") is False:
+        return (False, "")
+    if not (dev.get("ip") or "").strip():
+        return (False, "")
+    last_success = dev.get("last_backup") or 0
+    if now - last_success < cfg["interval"]:
+        return (False, "")
+    if dev.get("last_status") == "failed":
+        delay = backoff_delay(dev.get("fail_count"), cfg["backoff_base"], cfg["backoff_max"])
+        waited = now - (dev.get("last_attempt") or 0)
+        if waited < delay:
+            left = int((delay - waited) / 3600) + 1
+            fails = int(dev.get("fail_count") or 1)
+            return (False, f"in error backoff ({fails} failure(s), next try in ~{left} h)")
+    return (True, "")
+
+
+def reachable(ip, timeout):
+    """True when the device's lockdown TCP port accepts a connection. A bare
+    connect (immediately closed, no lockdown session) does not wake the phone or
+    ask for the passcode, so it is safe to run on every hourly tick."""
+    try:
+        with socket.create_connection((ip, LOCKDOWN_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def on_power(udid, ip):
-    """True when the device reports an external power source, False when it
-    does not, None when it cannot be asked (asleep, away)."""
+    """True when the device reports an external power source, False when it does
+    not, None when it cannot be asked (asleep, away). Opens a real lockdown
+    session, so only call it for a device already known to be reachable."""
     try:
         proc = subprocess.run(["podman", "exec", "idevice-backup", "idevice-tool", "ping", "--udid", udid, "--ip", ip],
                               capture_output=True, text=True, timeout=120)
@@ -52,48 +128,69 @@ def on_power(udid, ip):
     return None if value is None else bool(value)
 
 
-action = os.path.expanduser("~/.config/actions/run-backup/10backup")
-if not os.path.exists(action):
-    action = "/imageroot/actions/run-backup/10backup"
+def action_path():
+    action = os.path.expanduser("~/.config/actions/run-backup/10backup")
+    return action if os.path.exists(action) else "/imageroot/actions/run-backup/10backup"
 
-devices = load_devices()
-now = time.time()
-due = 0
-for udid, dev in devices.items():
-    if dev.get("auto_backup") is False:
-        continue
-    if not (dev.get("ip") or "").strip():
-        continue
-    last = dev.get("last_backup") or 0
-    if now - last < interval:
-        continue
-    due += 1
-    name = dev.get("name", udid)
-    if require_power:
-        power = on_power(udid, dev["ip"].strip())
-        if power is not True:
-            # not an error: wait for a run while the phone is on its charger
-            why = "not on power" if power is False else "cannot read the power state"
-            print(f"autobackup: {name} due but {why}, waiting for the next run", file=sys.stderr)
+
+def main():
+    env = os.environ
+    if not truthy(env.get("AUTOBACKUP_ENABLED", "false")):
+        print("autobackup: disabled", file=sys.stderr)
+        return 0
+
+    cfg = config(env)
+    action = action_path()
+    devices = devreg.load_devices()
+    now = time.time()
+    due = 0
+    for udid, dev in devices.items():
+        name = dev.get("name", udid)
+        proceed, reason = attempt_decision(dev, now, cfg)
+        if not proceed:
+            if reason:  # a backoff skip is worth a line; the quiet skips are not
+                due += 1
+                print(f"autobackup: {name} {reason}", file=sys.stderr)
             continue
-    age_h = int((now - last) / 3600) if last else "never"
-    print(f"autobackup: {name} due (last success {age_h}h ago), backing up", file=sys.stderr)
-    proc = subprocess.run([sys.executable, action], input=json.dumps({"udid": udid}),
-                          capture_output=True, text=True)
-    ok = proc.returncode == 0 and '"status": "ok"' in (proc.stdout or "")
-    if ok:
-        print(f"autobackup: {name} ok", file=sys.stderr)
-    else:
-        tail = (proc.stderr or "").strip().splitlines()[-1:] or [""]
-        print(f"autobackup: {name} failed/unreachable (will retry next run): {tail[0][-160:]}", file=sys.stderr)
+        due += 1
+        ip = dev["ip"].strip()
+        if not reachable(ip, cfg["reach_timeout"]):
+            # asleep or off the WiFi: skip without waking it, retry next tick
+            print(f"autobackup: {name} due but not reachable at {ip}:{LOCKDOWN_PORT} "
+                  "(asleep/away), waiting for the next run", file=sys.stderr)
+            continue
+        if cfg["require_power"]:
+            power = on_power(udid, ip)
+            if power is not True:
+                why = "not on power" if power is False else "cannot read the power state"
+                print(f"autobackup: {name} due but {why}, waiting for the next run", file=sys.stderr)
+                continue
+        last = dev.get("last_backup") or 0
+        age_h = int((now - last) / 3600) if last else "never"
+        print(f"autobackup: {name} due (last success {age_h}h ago), backing up", file=sys.stderr)
+        proc = subprocess.run([sys.executable, action], input=json.dumps({"udid": udid}),
+                              capture_output=True, text=True)
+        ok = proc.returncode == 0 and '"status": "ok"' in (proc.stdout or "")
+        if ok:
+            print(f"autobackup: {name} ok", file=sys.stderr)
+        else:
+            tail = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+            print(f"autobackup: {name} failed/unreachable (will retry after backoff): {tail[0][-160:]}", file=sys.stderr)
 
-if due == 0:
-    print("autobackup: nothing due", file=sys.stderr)
+    if due == 0:
+        print("autobackup: nothing due", file=sys.stderr)
 
-# Mail about devices without a successful backup for too long (optional,
-# pypkg/backupnotify.py); reload the registry, the runs above updated it.
-try:
-    import backupnotify
-    backupnotify.check(load_devices())
-except Exception as exc:
-    print(f"autobackup: overdue check failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+    # Mail about devices without a successful backup for too long, and once
+    # about devices that now need attention; reload, the runs above updated it.
+    try:
+        import backupnotify
+        registry = devreg.load_devices()
+        backupnotify.check(registry)
+        backupnotify.check_attention(registry)
+    except Exception as exc:
+        print(f"autobackup: overdue check failed ({type(exc).__name__}: {exc})", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
