@@ -108,6 +108,7 @@
     "run_waiting": "Connection lost, next attempt shortly ({n} of {m})",
     "run_attempt": "attempt {n} of {m}",
     "unfinished_kept": "+ 1 unfinished, will be continued",
+    "needs_attention": "needs attention — automatic backup keeps failing (try a backup over USB)",
     "snapshot_unfinished": "unfinished, cannot be restored",
     "notify_mail_to": "Mail when a backup is overdue (optional)",
     "notify_mail_to_placeholder": "admin@example.org",

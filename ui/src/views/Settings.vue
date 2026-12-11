@@ -429,6 +429,12 @@
                     >
                       {{ d.last_error }}
                     </div>
+                    <div
+                      v-if="d.needs_attention"
+                      class="status bad needs-attention"
+                    >
+                      {{ $t("settings.needs_attention") }}
+                    </div>
                   </template>
                 </td>
                 <td>

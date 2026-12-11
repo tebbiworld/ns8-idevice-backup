@@ -33,8 +33,20 @@
                     "last_backup": {
                         "type": "integer"
                     },
+                    "last_attempt": {
+                        "type": "integer",
+                        "title": "Time of the last backup attempt (success or failure), apart from last_backup (last success)"
+                    },
                     "last_status": {
                         "type": "string"
+                    },
+                    "fail_count": {
+                        "type": "integer",
+                        "title": "Consecutive failed automatic backups; reset on success"
+                    },
+                    "needs_attention": {
+                        "type": "boolean",
+                        "title": "Too many automatic backups failed in a row; the scheduler has backed off and mailed once"
                     },
                     "backup_count": {
                         "type": "integer"
