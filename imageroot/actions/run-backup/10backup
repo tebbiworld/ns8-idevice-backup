@@ -96,10 +96,19 @@ else:
         err = ("the device closed the connection (ConnectionTerminatedError). Unlock the iPhone, keep it "
                "awake and enter the passcode when it asks for it, then start the backup again.")
 
+try:
+    attention_after = max(1, int(os.environ.get("AUTOBACKUP_ATTENTION_AFTER", "3") or 3))
+except ValueError:
+    attention_after = 3
+
 with devreg.locked():
     devices = devreg.load_devices()
     dev = devices.get(udid)
     if dev is not None:
+        # last_attempt is tracked apart from last_backup (the last success) and
+        # fail_count counts consecutive failures, so the hourly scheduler can
+        # back a failing device off instead of retrying it every hour.
+        dev["last_attempt"] = now
         if ok:
             if "device_encrypted" in result:
                 dev["encryption"] = bool(result["device_encrypted"])
@@ -108,9 +117,14 @@ with devreg.locked():
             dev["last_backup"] = now
             dev["last_status"] = "ok"
             dev["last_error"] = ""
+            dev["fail_count"] = 0
+            dev["needs_attention"] = False
         else:
             dev["last_status"] = "failed"
             dev["last_error"] = err[:500]
+            fails = int(dev.get("fail_count") or 0) + 1
+            dev["fail_count"] = fails
+            dev["needs_attention"] = fails >= attention_after
         devreg.save_devices(devices)
 
 if not ok:

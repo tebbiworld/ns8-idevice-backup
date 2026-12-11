@@ -26,6 +26,9 @@ import agent
 
 STATE = "notify-state.json"
 DEFAULTS = {"NOTIFY_OVERDUE_DAYS": 14, "NOTIFY_REPEAT_DAYS": 7}
+# notify-state keys for the "needs attention" mail are namespaced so they never
+# collide with the per-device overdue keys (bare UDID) in the same file.
+ATTN_PREFIX = "attn:"
 
 
 def settings():
@@ -129,4 +132,66 @@ def check(devices, now=None):
     with open(tmp, "w") as fp:
         json.dump(state, fp)
     os.replace(tmp, STATE)
+    return sent
+
+
+def _recipients(cfg, dev):
+    recipients = [cfg["mail_to"]] if cfg["mail_to"] else []
+    if cfg["owners"] and dev.get("owner_mail") and dev["owner_mail"] not in recipients:
+        recipients.append(dev["owner_mail"])
+    return recipients
+
+
+def check_attention(devices, now=None):
+    """Mail once about each device the scheduler flagged `needs_attention` (too
+    many automatic backups failed in a row). One mail per episode: the reminder
+    is cleared again once the device recovers, so a later relapse mails afresh.
+    Returns the number of mails sent."""
+    cfg = settings()
+    if not cfg["mail_to"] and not cfg["owners"]:
+        return 0
+    now = now or time.time()
+    state = _load(STATE, {})
+    portal = os.environ.get("SELFSERVICE_HOST", "")
+    sent = 0
+    changed = False
+    for udid, dev in devices.items():
+        key = ATTN_PREFIX + udid
+        if not dev.get("needs_attention") or dev.get("auto_backup") is False:
+            if key in state:  # recovered or opted out: allow a fresh notice later
+                del state[key]
+                changed = True
+            continue
+        if key in state:  # already told them about this episode
+            continue
+        recipients = _recipients(cfg, dev)
+        if not recipients:
+            continue
+        name = dev.get("name") or udid
+        fails = int(dev.get("fail_count") or 0)
+        body = (
+            f"The automatic backup of the iPhone/iPad \"{name}\" (owner {dev.get('owner') or '-'}, "
+            f"WiFi IP {dev.get('ip') or '-'}) has failed {fails} times in a row and now needs attention.\n\n"
+            f"Last error: {dev.get('last_error') or '-'}\n\n"
+            "A frequent cause on iOS 26/27 is that Wi-Fi backups stop working after an iOS update "
+            "(the device drops the connection at the start of the backup). A backup over a cable "
+            "with iTunes/Finder (a data USB cable) still works in that case.\n\n"
+            "Automatic backups keep retrying this device, but only every few hours now, so it no "
+            "longer asks for the passcode every hour"
+            + (f". Portal: https://{portal}/" if portal else ".") + "\n"
+        )
+        try:
+            _send(recipients, f"iOS backup needs attention: {name} ({fails} failed attempts)", body)
+            state[key] = now
+            changed = True
+            sent += 1
+            print(f"notify: attention mail for {name} sent to {len(recipients)} recipient(s)", file=sys.stderr)
+        except Exception as exc:
+            # never print smtplib's text: it may echo addresses
+            print(agent.SD_WARNING + f"notify: attention mail for {name} not sent ({type(exc).__name__})", file=sys.stderr)
+    if changed:
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as fp:
+            json.dump(state, fp)
+        os.replace(tmp, STATE)
     return sent

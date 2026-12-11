@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Error backoff for automatic backups.** A device whose backup keeps failing is no longer retried every hour (which, on iOS 26/27, means a passcode prompt every hour). After a failure it is left alone for a growing delay (`AUTOBACKUP_BACKOFF_HOURS`, default 6 h, doubling up to `AUTOBACKUP_BACKOFF_MAX_HOURS`, default 12 h); the last attempt is tracked apart from the last success so a failing device no longer looks "due" every hour. After a few failures in a row (`AUTOBACKUP_ATTENTION_AFTER`, default 3) the device is flagged **needs attention** in the UI and an admin/owner is mailed once about it. Prompted by iOS 27 breaking Wi‑Fi backups across all devices after an update wave.
+- **Reachability pre-check before an automatic backup.** The scheduler first makes a bare TCP connection to the device's lockdown port; this does not open a lockdown session, so it never wakes the phone or asks for the passcode. An unreachable device (asleep, off the WiFi) is skipped silently and is not counted as a failure, so it is retried as soon as it is back.
+
 ## 1.6.1 — 2026-11-30
 
 - pymobiledevice3 11.14.0 → 11.67.2 (automatic upstream update).
